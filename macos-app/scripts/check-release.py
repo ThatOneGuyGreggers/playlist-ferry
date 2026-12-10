@@ -47,6 +47,7 @@ def main() -> None:
             "HOME": str(root),
             "PATH": str(resources / "tools") + ":/usr/bin:/bin",
             "PLAYLIST_FERRY_BUNDLED": "1",
+            "PLAYLIST_FERRY_TEST_RESOURCES": str(resources),
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         for name in (
@@ -72,6 +73,14 @@ def main() -> None:
             str(resources),
             env=environment,
         )
+        run(
+            str(python),
+            "-I",
+            "-B",
+            str(APP_ROOT / "Tests/test_video_presets.py"),
+            str(resources),
+            env=environment,
+        )
         binary = root / "WorkerManagerTests"
         run(
             "swiftc",
@@ -84,6 +93,15 @@ def main() -> None:
             str(binary),
         )
         run(str(binary))
+        queue_binary = root / "DownloadQueueTests"
+        run(
+            "swiftc", "-parse-as-library",
+            str(APP_ROOT / "Swift/WorkerManager.swift"),
+            str(APP_ROOT / "Swift/DownloadQueue.swift"),
+            str(APP_ROOT / "Tests/DownloadQueueTests.swift"),
+            "-module-cache-path", str(args.module_cache), "-o", str(queue_binary),
+        )
+        run(str(queue_binary))
         updater_binary = root / "UpdateManagerTests"
         run(
             "swiftc",
@@ -98,7 +116,7 @@ def main() -> None:
         run(str(updater_binary))
         run("codesign", "--verify", "--deep", "--strict", str(app))
     print(
-        "Extracted candidate passed protocol, native lifecycle, audio, and signature checks."
+        "Extracted candidate passed protocol, native lifecycle, audio, video, and signature checks."
     )
 
 

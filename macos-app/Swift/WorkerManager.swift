@@ -8,11 +8,38 @@ struct Track: Decodable, Identifiable {
     let artists: [String]
     let duration: Int
     let position: Int?
+    let download_data: String?
 }
 
 struct PlaylistMetadata: Decodable {
     let name: String
     let author_name: String
+    let cover_url: String?
+}
+
+struct TransferProgress {
+    let stage: String
+    let fraction: Double?
+    let downloadedBytes: Double?
+    let totalBytes: Double?
+    let speed: Double?
+    let eta: Double?
+    let updatedAt = Date()
+
+    init(stage: String = "Preparing download", fraction: Double? = nil,
+         downloadedBytes: Double? = nil, totalBytes: Double? = nil,
+         speed: Double? = nil, eta: Double? = nil) {
+        func bounded(_ value: Double?) -> Double? {
+            guard let value, value.isFinite, value >= 0, value < Double(Int64.max) else { return nil }
+            return value
+        }
+        self.stage = String(stage.prefix(80))
+        self.fraction = bounded(fraction).map { min($0, 1) }
+        self.downloadedBytes = bounded(downloadedBytes)
+        self.totalBytes = bounded(totalBytes)
+        self.speed = bounded(speed)
+        self.eta = bounded(eta)
+    }
 }
 
 private struct WorkerEvent: Decodable {
@@ -24,6 +51,13 @@ private struct WorkerEvent: Decodable {
     let failed: Int?
     let metadata: PlaylistMetadata?
     let songs: [Track]?
+    let stage: String?
+    let fraction: Double?
+    let downloaded_bytes: Double?
+    let total_bytes: Double?
+    let speed: Double?
+    let eta: Double?
+    let path: String?
 }
 
 // Retain only a bounded diagnostic tail while continuously draining stderr.
@@ -48,20 +82,36 @@ private final class WorkerDiagnostics: @unchecked Sendable {
 @MainActor
 final class WorkerManager: ObservableObject {
     @Published private(set) var busy = false
+    @Published private(set) var isPaused = false
     @Published private(set) var playlist: PlaylistMetadata?
     @Published private(set) var previewedURL: String?
     @Published private(set) var tracks: [Track] = []
     @Published private(set) var statuses: [String: String] = [:]
+    @Published private(set) var transferProgress: [String: TransferProgress] = [:]
     @Published private(set) var manualURLs: [String: String] = [:]
     @Published private(set) var playlistPath: URL?
     @Published private(set) var message: String?
+    @Published private(set) var filePaths: [String: URL] = [:]
+    private var downloadDestination: URL?
+    private var downloading = false
+
+    var canPauseDownloads: Bool { busy && downloading }
+
+    func location(for trackID: String) -> URL? {
+        if let file = filePaths[trackID], FileManager.default.fileExists(atPath: file.path) { return file }
+        if let downloadDestination, FileManager.default.fileExists(atPath: downloadDestination.path) { return downloadDestination }
+        return nil
+    }
 
     private var process: Process?
     private var deadline: DispatchWorkItem?
     private var retryingTrackID: String?
     private let testRuntime: (URL, URL)?
+    private let downloadIdleTimeout: TimeInterval
+    private var lastDownloadActivity: TimeInterval = 0
 
-    init(python: URL? = nil, script: URL? = nil) {
+    init(python: URL? = nil, script: URL? = nil, downloadIdleTimeout: TimeInterval = 900) {
+        self.downloadIdleTimeout = max(0.1, downloadIdleTimeout)
         if let python, let script { testRuntime = (python, script) }
         else { testRuntime = nil }
     }
@@ -73,8 +123,11 @@ final class WorkerManager: ObservableObject {
         previewedURL = nil
         tracks = []
         statuses = [:]
+        transferProgress = [:]
         manualURLs = [:]
         playlistPath = nil
+        filePaths = [:]
+        downloadDestination = nil
         start(["version": 1, "action": "preview", "url": url])
     }
 
@@ -94,7 +147,10 @@ final class WorkerManager: ObservableObject {
             return
         }
         statuses = [:]
+        transferProgress = [:]
         playlistPath = nil
+        filePaths = [:]
+        downloadDestination = destination
         start(["version": 1, "action": "download", "url": url,
                "destination": destination.path, "preset": preset,
                "create_playlist": createPlaylist,
@@ -106,6 +162,25 @@ final class WorkerManager: ObservableObject {
 
     func manualURL(for trackID: String) -> String {
         manualURLs[trackID] ?? ""
+    }
+
+    func downloadItem(track: Track, sourceURL: String, destination: URL, preset: String,
+                      youtubeArtwork: String, manualURL: String = "") {
+        guard !busy else { return }
+        guard let data = track.download_data else {
+            message = "Preview this item again before downloading."
+            return
+        }
+        tracks = [track]
+        previewedURL = sourceURL
+        downloadDestination = destination
+        statuses = [track.id: "Downloading"]
+        transferProgress = [track.id: TransferProgress()]
+        filePaths = [:]
+        start(["version": 1, "action": "download_item", "url": sourceURL,
+               "track_id": track.id, "download_data": data, "destination": destination.path,
+               "preset": preset, "youtube_artwork": youtubeArtwork,
+               "manual_url": manualURL.trimmingCharacters(in: .whitespacesAndNewlines)])
     }
 
     func setManualURL(_ url: String, for trackID: String) {
@@ -124,6 +199,8 @@ final class WorkerManager: ObservableObject {
             return
         }
         statuses[trackID] = "Downloading"
+        downloadDestination = destination
+        transferProgress[trackID] = TransferProgress()
         retryingTrackID = trackID
         var request: [String: Any] = [
             "version": 1,
@@ -143,14 +220,69 @@ final class WorkerManager: ObservableObject {
         if let task = process { Self.stop(task) }
         process = nil
         busy = false
+        isPaused = false
+        downloading = false
+        finishActiveTracks("Canceled")
         if let trackID = retryingTrackID { statuses[trackID] = "Failed: Canceled" }
         retryingTrackID = nil
         message = "Canceled."
     }
 
+    func pauseDownloads() {
+        guard canPauseDownloads, !isPaused, let task = process, task.isRunning else { return }
+        let pid = task.processIdentifier
+        guard kill(-pid, SIGSTOP) == 0 || kill(pid, SIGSTOP) == 0 else {
+            message = "Could not pause this download."
+            return
+        }
+        deadline?.cancel()
+        isPaused = true
+    }
+
+    func resumeDownloads() {
+        guard canPauseDownloads, isPaused, let task = process, task.isRunning else { return }
+        let pid = task.processIdentifier
+        guard kill(-pid, SIGCONT) == 0 || kill(pid, SIGCONT) == 0 else {
+            message = "Could not resume this download."
+            return
+        }
+        isPaused = false
+        for (id, progress) in transferProgress {
+            transferProgress[id] = TransferProgress(
+                stage: progress.stage, fraction: progress.fraction,
+                downloadedBytes: progress.downloadedBytes, totalBytes: progress.totalBytes
+            )
+        }
+        lastDownloadActivity = ProcessInfo.processInfo.systemUptime
+        monitorDownload(task)
+    }
+
+    private func finishActiveTracks(_ reason: String) {
+        for id in Array(transferProgress.keys) {
+            if statuses[id] == "Downloading" { statuses[id] = "Failed: \(reason)" }
+        }
+        transferProgress = [:]
+    }
+
+    private func monitorDownload(_ task: Process) {
+        let check = DispatchWorkItem { [weak self, weak task] in
+            guard let self, let task, self.process === task, !self.isPaused else { return }
+            if ProcessInfo.processInfo.systemUptime - self.lastDownloadActivity >= self.downloadIdleTimeout {
+                Self.stop(task)
+                self.message = "The download stopped reporting progress. Check your connection and retry; partial files can resume."
+            } else {
+                self.monitorDownload(task)
+            }
+        }
+        deadline = check
+        DispatchQueue.main.asyncAfter(deadline: .now() + min(15, downloadIdleTimeout / 2), execute: check)
+    }
+
     nonisolated private static func stop(_ task: Process) {
         guard task.isRunning else { return }
         let pid = task.processIdentifier
+        // A suspended worker must continue before it can handle termination.
+        if kill(-pid, SIGCONT) != 0 { _ = kill(pid, SIGCONT) }
         // The Python worker creates its own group; handle the startup race too.
         if kill(-pid, SIGTERM) != 0 { task.terminate() }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2) {
@@ -189,6 +321,7 @@ final class WorkerManager: ObservableObject {
                       FileManager.default.isExecutableFile(atPath: $0.path)
                   }) else {
                 message = "The app runtime is missing. Reinstall Playlist Ferry or set up the development environment."
+                finishActiveTracks("Could not start download")
                 return
             }
             try launch(request, python: python, script: script, bundled: isBundled && !isTestBundle)
@@ -196,6 +329,7 @@ final class WorkerManager: ObservableObject {
             message = "Could not start the worker: \(error.localizedDescription)"
             process = nil
             busy = false
+            finishActiveTracks("Could not start download")
         }
     }
 
@@ -252,6 +386,8 @@ final class WorkerManager: ObservableObject {
         }
         try task.run()
         process = task
+        downloading = request["action"] as? String != "preview"
+        isPaused = false
         busy = true
         DispatchQueue.global(qos: .utility).async {
             let handle = errors.fileHandleForReading
@@ -270,13 +406,18 @@ final class WorkerManager: ObservableObject {
             try? input.fileHandleForWriting.close()
             throw error
         }
-        let timeout = DispatchWorkItem { [weak self, weak task] in
-            guard let task, self?.process === task else { return }
-            Self.stop(task)
-            self?.message = "The operation timed out. Check your connection and try a smaller playlist."
+        if request["action"] as? String == "preview" {
+            let timeout = DispatchWorkItem { [weak self, weak task] in
+                guard let task, self?.process === task else { return }
+                Self.stop(task)
+                self?.message = "The preview timed out. Check your connection and try a smaller playlist."
+            }
+            deadline = timeout
+            DispatchQueue.main.asyncAfter(deadline: .now() + 120, execute: timeout)
+        } else {
+            lastDownloadActivity = ProcessInfo.processInfo.systemUptime
+            monitorDownload(task)
         }
-        deadline = timeout
-        DispatchQueue.main.asyncAfter(deadline: .now() + (request["action"] as? String == "preview" ? 120 : 14_400), execute: timeout)
         readEvents(
             output,
             task: task,
@@ -308,6 +449,9 @@ final class WorkerManager: ObservableObject {
                     sawTerminal = sawTerminal || (event.event == "error" || event.event == (expectsDownload ? "complete" : "playlist"))
                     DispatchQueue.main.async {
                         guard self?.process === task else { return }
+                        if ["playlist", "track_started", "track_progress", "track_complete", "track_failed", "complete"].contains(event.event) {
+                            self?.lastDownloadActivity = ProcessInfo.processInfo.systemUptime
+                        }
                         self?.apply(event)
                         if event.event == "playlist" { self?.previewedURL = requestURL }
                     }
@@ -330,22 +474,46 @@ final class WorkerManager: ObservableObject {
                 }
                 self.process = nil
                 self.busy = false
+                self.isPaused = false
+                self.downloading = false
+                self.finishActiveTracks(self.message ?? "Worker stopped")
             }
         }
     }
 
     private func apply(_ event: WorkerEvent) {
+        if let id = event.id, let path = event.path, path.hasPrefix("/") {
+            filePaths[id] = URL(fileURLWithPath: path)
+        }
         switch event.event {
         case "playlist":
             playlist = event.metadata
             tracks = event.songs ?? []
             statuses = [:]
+            transferProgress = [:]
         case "track_started":
-            if let id = event.id { statuses[id] = "Downloading" }
+            if let id = event.id {
+                statuses[id] = "Downloading"
+                transferProgress[id] = TransferProgress()
+            }
+        case "track_progress":
+            if let id = event.id, statuses[id] == "Downloading" {
+                transferProgress[id] = TransferProgress(
+                    stage: event.stage ?? "Downloading", fraction: event.fraction,
+                    downloadedBytes: event.downloaded_bytes, totalBytes: event.total_bytes,
+                    speed: event.speed, eta: event.eta
+                )
+            }
         case "track_complete":
-            if let id = event.id { statuses[id] = "Saved" }
+            if let id = event.id {
+                statuses[id] = "Saved"
+                transferProgress[id] = nil
+            }
         case "track_failed":
-            if let id = event.id { statuses[id] = "Failed: \(event.message ?? "Unknown error")" }
+            if let id = event.id {
+                statuses[id] = "Failed: \(event.message ?? "Unknown error")"
+                transferProgress[id] = nil
+            }
         case "complete":
             retryingTrackID = nil
             if let path = event.playlist_path { playlistPath = URL(fileURLWithPath: path) }

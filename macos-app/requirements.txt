@@ -1,1 +1,2 @@
 -e ../spotify-downloader
+ytmusicapi>=1.12.4,<2

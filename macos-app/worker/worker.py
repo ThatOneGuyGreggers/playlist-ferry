@@ -1,14 +1,19 @@
 """One-request spotDL worker. Each stdout line is a JSON event for the app."""
 
-import contextlib
 import asyncio
+import contextlib
 import json
 import logging
+import math
 import os
 import re
 import shlex
+import shutil
+import subprocess
 import sys
-from dataclasses import replace
+import threading
+import time
+from dataclasses import asdict, is_dataclass, replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
@@ -18,6 +23,7 @@ MAX_TRACKS = 1_000
 MAX_CONCURRENT_DOWNLOADS = 8
 MAX_EVENT_BYTES = 4_194_304
 PROTOCOL_STDOUT = sys.stdout
+EMIT_LOCK = threading.Lock()
 OUTPUT_PRESETS = {
     "apple-universal": {
         "format": "m4a",
@@ -39,6 +45,13 @@ OUTPUT_PRESETS = {
         "bitrate": "128k",
         "ffmpeg_args": "-ar 44100 -ac 2",
     },
+}
+VIDEO_PRESETS = {
+    "video-mp4-720": {"container": "mp4", "height": 720},
+    "video-mp4-1080": {"container": "mp4", "height": 1080},
+    "video-mkv-best": {"container": "mkv", "height": None},
+    "video-mp4-hevc-720": {"container": "mp4", "height": 720, "codec": "hevc"},
+    "video-mp4-hevc-1080": {"container": "mp4", "height": 1080, "codec": "hevc"},
 }
 # Development uses the pinned checkout. A local test bundle places the checkout
 # beside this script, while a release imports the installed wheel.
@@ -63,7 +76,75 @@ def emit(event: str, **data: object) -> None:
     payload = json.dumps({"event": event, **data})
     if len(payload.encode("utf-8")) > MAX_EVENT_BYTES:
         raise ValueError("Playlist response exceeds the supported size.")
-    print(payload, file=PROTOCOL_STDOUT, flush=True)
+    with EMIT_LOCK:
+        print(payload, file=PROTOCOL_STDOUT, flush=True)
+
+
+class TrackProgress:
+    """Send bounded updates without flooding the app during fast transfers."""
+
+    def __init__(self, track_id: str):
+        self.track_id = track_id
+        self.last_time = float("-inf")
+        self.last_stage = None
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def number(value):
+        if (
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value >= 0
+        ):
+            return value
+        return None
+
+    def update(self, stage: str, fraction=None, path=None, **metrics):
+        with self.lock:
+            now = time.monotonic()
+            if stage == self.last_stage and now - self.last_time < 0.5:
+                return
+            self.last_time, self.last_stage = now, stage
+            fraction = self.number(fraction)
+            emit(
+                "track_progress", id=self.track_id, stage=stage,
+                fraction=min(fraction, 1) if fraction is not None else None,
+                path=path if isinstance(path, str) and len(path) <= 4096 else None,
+                **{key: self.number(value) for key, value in metrics.items()},
+            )
+
+    def download_hook(self, data):
+        if data.get("status") == "finished":
+            self.update("Preparing next stream or processing")
+            return
+        if data.get("status") != "downloading":
+            return
+        info = data.get("info_dict") or {}
+        stage = "Downloading"
+        if info.get("vcodec") == "none":
+            stage = "Downloading audio"
+        elif info.get("acodec") == "none":
+            stage = "Downloading video"
+        total = self.number(data.get("total_bytes")) or self.number(data.get("total_bytes_estimate"))
+        downloaded = self.number(data.get("downloaded_bytes"))
+        self.update(
+            stage, downloaded / total if total and downloaded is not None else None,
+            downloaded_bytes=downloaded, total_bytes=total,
+            speed=data.get("speed"), eta=data.get("eta"),
+            path=data.get("tmpfilename") or data.get("filename"),
+        )
+
+    def processing_hook(self, data):
+        if data.get("status") == "started":
+            stage = "Merging video and audio" if data.get("postprocessor") == "Merger" else "Finalizing video"
+            self.update(stage)
+
+    def audio_hook(self, tracker, message):
+        fraction = None
+        if message == "Downloading":
+            fraction = max(0, min(1, (tracker.progress - 40) / 30))
+        elif message == "Converting":
+            fraction = max(0, min(1, (tracker.progress - 70) / 25))
+        self.update(message, fraction)
 
 
 def validate_source_url(value: object) -> tuple[str, str]:
@@ -318,7 +399,7 @@ def load_youtube(url: str):
     with YoutubeDL(youtube_options()) as client:
         info = client.extract_info(url, download=False)
     if not isinstance(info, dict):
-        raise ValueError("YouTube did not return video information.")
+        raise ValueError("YouTube did not return video information.")  # noqa: TRY004 - Keep malformed extractor data on the protocol validation path.
     raw_entries = info.get("entries")
     entries = [entry for entry in raw_entries or [] if isinstance(entry, dict)]
     if raw_entries is None:
@@ -358,13 +439,16 @@ def song_data(song) -> dict:
         "artists": song.artists,
         "duration": song.duration,
         "position": song.list_position,
+        "download_data": json.dumps(asdict(song)) if is_dataclass(song) else None,
     }
 
 
 def output_settings(preset_name: object) -> dict:
-    """Return bounded FFmpeg settings for a known device profile."""
+    """Return bounded settings for a known audio or video profile."""
+    if isinstance(preset_name, str) and preset_name in VIDEO_PRESETS:
+        return VIDEO_PRESETS[preset_name].copy()
     if not isinstance(preset_name, str) or preset_name not in OUTPUT_PRESETS:
-        supported = ", ".join(OUTPUT_PRESETS)
+        supported = ", ".join([*OUTPUT_PRESETS, *VIDEO_PRESETS])
         raise ValueError(f"Choose a supported output preset: {supported}.")
     return OUTPUT_PRESETS[preset_name].copy()
 
@@ -509,6 +593,130 @@ def update_apple_music_playlist(
     return playlist
 
 
+def media_tool(name: str) -> str:
+    """Use the same media-tool installation for conversion and probing."""
+    if os.environ.get("PLAYLIST_FERRY_BUNDLED") == "1":
+        return str(WORKER_DIRECTORY / "tools" / name)
+    if os.environ.get("SPOTDL_FFMPEG"):
+        return str(Path(os.environ["SPOTDL_FFMPEG"]).parent / name)
+    tool = shutil.which(name)
+    if tool is None:
+        raise RuntimeError(f"The {name} executable is missing.")
+    return tool
+
+
+def encode_hevc(output: Path, progress: TrackProgress, height: int) -> Path:
+    """Replace a downloaded H.264 file only after successful HEVC conversion."""
+    probe = json.loads(subprocess.check_output([
+        media_tool("ffprobe"), "-v", "error", "-show_streams", "-show_format",
+        "-of", "json", str(output),
+    ], timeout=30))
+    video = next(stream for stream in probe["streams"] if stream["codec_type"] == "video")
+    if video["codec_name"] == "hevc":
+        return output
+    def positive_number(value):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) and number > 0 else 0
+        except (TypeError, ValueError):
+            return 0
+    duration = positive_number(probe.get("format", {}).get("duration"))
+    source_bitrate = positive_number(video.get("bit_rate"))
+    bitrate = max(100_000, int(source_bitrate * 0.75)) if source_bitrate > 0 else (2_500_000 if height == 720 else 5_000_000)
+    temporary = output.with_name(f".{output.stem}.encoding.mp4")
+    try:
+        encoders = subprocess.check_output([
+            media_tool("ffmpeg"), "-hide_banner", "-encoders",
+        ], stderr=subprocess.STDOUT, timeout=30).decode()
+        supported = {line.split()[1] for line in encoders.splitlines() if len(line.split()) >= 2}
+        candidates = [name for name in ("hevc_videotoolbox", "libkvazaar", "libx265") if name in supported]
+        for encoder in candidates:
+            stage = "Encoding H.265" if encoder == "hevc_videotoolbox" else "Encoding H.265 (software)"
+            progress.update(stage, path=str(output))
+            extra = (["-allow_sw", "1"] if encoder == "hevc_videotoolbox" else
+                     ["-kvazaar-params", "preset=fast,threads=2"] if encoder == "libkvazaar" else
+                     ["-preset", "fast", "-x265-params", "log-level=error:pools=2"])
+            with subprocess.Popen([
+                media_tool("ffmpeg"), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", str(output), "-map", "0:v:0", "-map", "0:a:0?",
+                "-c:v", encoder, *extra, "-b:v", str(bitrate),
+                "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-c:a", "copy",
+                "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", str(temporary),
+            ], stdout=subprocess.PIPE, stderr=sys.stderr, text=True) as process:
+                for line in process.stdout:
+                    if line.startswith("out_time_us="):
+                        value = line.strip().partition("=")[2]
+                        if value.isdigit():
+                            progress.update(stage, int(value) / 1_000_000 / duration if duration > 0 else None)
+                if process.wait() == 0:
+                    break
+        else:
+            raise RuntimeError("H.265 encoding failed. The downloaded source has been retained; choose H.264 or reinstall the media tools.")
+        if not temporary.is_file() or temporary.stat().st_size == 0:
+            raise RuntimeError("H.265 encoding did not produce a video file.")
+        # Verify the codec and retain sound before replacing the source.
+        converted = json.loads(subprocess.check_output([
+            media_tool("ffprobe"), "-v", "error", "-show_streams", "-of", "json", str(temporary),
+        ], timeout=30))
+        streams = converted["streams"]
+        if not any(s.get("codec_name") == "hevc" for s in streams) or (
+            any(s["codec_type"] == "audio" for s in probe["streams"])
+            and not any(s["codec_type"] == "audio" for s in streams)
+        ):
+            raise RuntimeError("H.265 output verification failed; the downloaded source has been retained.")
+        temporary.replace(output)
+        return output
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def download_video(song, destination: Path, preset_name: str) -> Path:
+    """Keep video and audio, merging separate streams with the packaged FFmpeg."""
+    from yt_dlp import YoutubeDL
+
+    preset = VIDEO_PRESETS[preset_name]
+    container = preset["container"]
+    options = youtube_options()
+    progress = TrackProgress(song.song_id)
+    options.update({
+        "skip_download": False,
+        "extract_flat": False,
+        "noplaylist": True,
+        "noprogress": True,
+        "fragment_retries": 2,
+        "progress_hooks": [progress.download_hook],
+        "postprocessor_hooks": [progress.processing_hook],
+        "merge_output_format": container,
+        "outtmpl": str(destination / (
+            f"{song_position(song):04d} - %(title).150B [%(id)s]"
+            f" [{preset_name}].%(ext)s"
+        )),
+        "postprocessors": [{"key": "FFmpegVideoRemuxer", "preferedformat": container}],
+    })
+    if container == "mp4":
+        # Select native H.264/AAC for Apple playback without lossy re-encoding.
+        height = preset["height"]
+        video = f"[height<={height}][vcodec^=avc1]"
+        options["format"] = (
+            f"bestvideo{video}[ext=mp4]+bestaudio[ext=m4a][acodec^=mp4a]"
+            f"/best{video}[ext=mp4][acodec^=mp4a]"
+        )
+    else:
+        options["format"] = "bestvideo+bestaudio/best[vcodec!=none][acodec!=none]"
+    if os.environ.get("SPOTDL_FFMPEG"):
+        options["ffmpeg_location"] = os.environ["SPOTDL_FFMPEG"]
+    outputs = []
+    options["post_hooks"] = [outputs.append]
+    with YoutubeDL(options) as client:
+        client.extract_info(song.download_url or song.url, download=True)
+    if not outputs or not Path(outputs[-1]).is_file():
+        raise RuntimeError("No YouTube video file was downloaded.")
+    output = Path(outputs[-1])
+    if preset.get("codec") == "hevc":
+        return encode_hevc(output, progress, preset["height"])
+    return output
+
+
 def download(
     songs: list,
     destination: Path,
@@ -562,7 +770,16 @@ def download(
         )
     settings["simple_tui"] = True
     settings["load_config"] = False
-    downloader = Downloader(settings=settings)
+    is_video = preset_name in VIDEO_PRESETS
+    downloader = None if is_video else Downloader(settings=settings)
+    progress = {song.song_id: TrackProgress(song.song_id) for song in songs}
+    if downloader is not None:
+        # spotDL otherwise suppresses numerical download/conversion updates in
+        # simple terminal mode. Keep terminal rendering off and use its callback.
+        downloader.progress_handler.web_ui = True
+        downloader.progress_handler.update_callback = (
+            lambda tracker, message: progress[tracker.song.song_id].audio_hook(tracker, message)
+        )
     failures = 0
     completed: list[tuple[int, object, Path]] = []
 
@@ -575,10 +792,14 @@ def download(
             async with gate:
                 override = manual_urls.get(original_song.song_id)
                 song = replace(original_song, download_url=override) if override else original_song
-                song = prepare_download_song(song, preset["format"])
+                if not is_video:
+                    song = prepare_download_song(song, preset["format"])
                 emit("track_started", id=song.song_id, index=index, total=len(songs))
                 try:
-                    _, output = await downloader.async_search_and_download(song)
+                    if is_video:
+                        output = await asyncio.to_thread(download_video, song, destination, preset_name)
+                    else:
+                        _, output = await downloader.async_search_and_download(song)
                     if output is None:
                         raise RuntimeError("No matching YouTube audio was downloaded.")
                     completed.append((index, song, Path(output)))
@@ -596,24 +817,27 @@ def download(
             *(download_one(index, song) for index, song in enumerate(songs, start=1))
         )
 
-    try:
-        downloader.loop.run_until_complete(download_all())
-    finally:
-        downloader.loop.close()
+    if is_video:
+        asyncio.run(download_all())
+    else:
+        try:
+            downloader.loop.run_until_complete(download_all())
+        finally:
+            downloader.loop.close()
     playlist_path = None
     artwork_path = None
-    if create_playlist and completed:
+    if create_playlist and completed and not is_video:
         playlist_path = write_apple_music_playlist(
             destination,
             playlist_name,
             [(song, path) for _, song, path in sorted(completed)],
         )
-    elif playlist_to_update is not None and completed:
+    elif playlist_to_update is not None and completed and not is_video:
         _, repaired_song, repaired_path = completed[0]
         playlist_path = update_apple_music_playlist(
             playlist_to_update, destination, repaired_song, repaired_path
         )
-    if playlist_artwork_url is not None and completed:
+    if playlist_artwork_url is not None and completed and not is_video:
         artwork_path = write_youtube_playlist_artwork(
             destination, playlist_name, playlist_artwork_url
         )
@@ -631,7 +855,7 @@ def handle(request: dict) -> None:
     if request.get("version") != 1:
         raise ValueError("Unsupported worker protocol version.")
     action = request.get("action")
-    if action not in ("preview", "download", "retry_track"):
+    if action not in ("preview", "download", "retry_track", "download_item"):
         raise ValueError("Unknown worker action.")
     source, url = validate_source_url(request.get("url"))
     destination = None
@@ -639,8 +863,9 @@ def handle(request: dict) -> None:
     create_playlist = True
     concurrent_downloads = 3
     youtube_artwork = "video"
+    playlist_cover_url = None
     raw_manual_urls: object = {}
-    if action in ("download", "retry_track"):
+    if action in ("download", "retry_track", "download_item"):
         raw_destination = request.get("destination")
         if not isinstance(raw_destination, str) or not raw_destination:
             raise ValueError("Choose a destination folder.")
@@ -649,6 +874,8 @@ def handle(request: dict) -> None:
             raise ValueError("The destination folder is unavailable.")
         preset_name = request.get("preset")
         output_settings(preset_name)
+        if preset_name in VIDEO_PRESETS and source != "youtube":
+            raise ValueError("Video presets require a YouTube video or playlist URL.")
         if action == "download":
             create_playlist = request.get("create_playlist", True)
             if not isinstance(create_playlist, bool):
@@ -669,6 +896,44 @@ def handle(request: dict) -> None:
             if youtube_artwork not in {"video", "both", "none"}:
                 raise ValueError("Choose YouTube artwork or no artwork.")
             raw_manual_urls = request.get("manual_urls", {})
+
+    if action == "download_item":
+        # Native queue workers receive one metadata snapshot from preview. Avoid
+        # fetching an entire playlist again for every independently paused item.
+        from spotdl.types.song import Song
+        payload = request.get("download_data")
+        if not isinstance(payload, str):
+            raise ValueError("Preview this item again before downloading.")
+        raw_song = json.loads(payload)
+        if not isinstance(raw_song, dict):
+            raise ValueError("Invalid queued item metadata.")
+        try:
+            song = Song(**raw_song)
+        except (TypeError, ValueError) as error:
+            raise ValueError("Invalid queued item metadata. Preview this link again.") from error
+        if not isinstance(song.song_id, str) or song.song_id != request.get("track_id"):
+            raise ValueError("The queued item does not match its preview.")
+        if not isinstance(song.name, str) or not isinstance(song.artists, list) or not all(isinstance(a, str) for a in song.artists):
+            raise ValueError("Invalid queued item title or artists.")
+        if isinstance(song.list_position, bool) or not isinstance(song.list_position, int) or not 1 <= song.list_position <= MAX_TRACKS:
+            raise ValueError("Invalid queued item position.")
+        if source == "youtube":
+            song = replace(song, download_url=validate_youtube_video_url(song.download_url or song.url))
+            choice = request.get("youtube_artwork", "video")
+            if choice not in {"video", "both", "none"}:
+                raise ValueError("Choose YouTube artwork or no artwork.")
+            song = apply_youtube_artwork_choice([song], choice)[0]
+        else:
+            from spotdl.utils.config import SPOTIFY_OPTIONS
+            from spotdl.utils.spotify import SpotifyClient
+            SpotifyClient.init(**SPOTIFY_OPTIONS)
+            if song.download_url:
+                song = replace(song, download_url=validate_youtube_video_url(song.download_url))
+        manual = request.get("manual_url")
+        overrides = {song.song_id: validate_youtube_video_url(manual)} if manual else {}
+        assert destination is not None and isinstance(preset_name, str)
+        download([song], destination, preset_name, song.list_name or "Playlist Ferry", False, 1, overrides)
+        return
 
     metadata, songs = load_source(source, url)
     if action == "download" and source == "youtube":
@@ -758,7 +1023,7 @@ def main() -> int:
     try:
         request = json.loads(raw)
         if not isinstance(request, dict):
-            raise ValueError("Worker request must be an object.")
+            raise ValueError("Worker request must be an object.")  # noqa: TRY004 - Invalid request types use the protocol's validation exit code.
         # Keep dependency progress and diagnostics off the JSON event channel.
         with contextlib.redirect_stdout(sys.stderr):
             handle(request)

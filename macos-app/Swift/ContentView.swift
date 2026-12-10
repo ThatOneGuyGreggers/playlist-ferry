@@ -47,12 +47,37 @@ private enum YouTubeArtworkChoice: String {
     case none
 }
 
+private enum VideoPreset: String, CaseIterable, Identifiable {
+    case mp4_720 = "video-mp4-720"
+    case mp4_1080 = "video-mp4-1080"
+    case mkvBest = "video-mkv-best"
+
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .mp4_720: return "MP4 · Up to 720p"
+        case .mp4_1080: return "MP4 · Up to 1080p"
+        case .mkvBest: return "MKV · Best available"
+        }
+    }
+}
+
+private enum VideoCodec: String, CaseIterable, Identifiable {
+    case h264, hevc
+    var id: String { rawValue }
+    var name: String { self == .h264 ? "H.264 · Copy source" : "H.265 / HEVC · Convert" }
+}
+
 struct ContentView: View {
     @StateObject private var worker = WorkerManager()
+    @StateObject private var queue = DownloadQueue()
     @StateObject private var updater = UpdateManager()
     @State private var playlistURL = ""
     @State private var destination: URL?
     @State private var preset = AudioPreset.appleUniversal
+    @State private var downloadVideo = false
+    @State private var videoPreset = VideoPreset.mp4_1080
+    @State private var videoCodec = VideoCodec.h264
     @State private var createAppleMusicPlaylist = true
     @State private var concurrentDownloads = 3
     @State private var youtubeArtwork = YouTubeArtworkChoice.video
@@ -95,6 +120,11 @@ struct ContentView: View {
             )
         }
         .task { await updater.checkForUpdates() }
+        .onChange(of: concurrentDownloads) { queue.setConcurrency($0) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            worker.cancel()
+            queue.cancelAll()
+        }
     }
 
     private var settingsSidebar: some View {
@@ -112,23 +142,64 @@ struct ContentView: View {
                     .accessibilityValue(destination?.path ?? "No folder selected")
             }
 
-            Section("Audio for Apple Devices") {
-                Picker("Preset", selection: $preset) {
-                    ForEach(AudioPreset.allCases) { option in
-                        Text(option.name).tag(option)
+            Section("Download Format") {
+                Toggle("Download YouTube video", isOn: $downloadVideo)
+                    .disabled(worker.busy)
+                if downloadVideo {
+                    Picker("Video preset", selection: $videoPreset) {
+                        ForEach(VideoPreset.allCases) { option in
+                            Text(option.name).tag(option)
+                        }
                     }
+                    .disabled(worker.busy)
+                    DisclosureGroup("Advanced video options") {
+                        if videoPreset != .mkvBest {
+                            Picker("Video codec", selection: $videoCodec) {
+                                ForEach(VideoCodec.allCases) { codec in
+                                    Text(codec.name).tag(codec)
+                                }
+                            }
+                            .disabled(worker.busy)
+                            Text(videoCodec == .hevc
+                                 ? "H.265 converts after downloading, using hardware encoding when available and software otherwise. It adds processing time and may change quality and file size. It does not reduce download data."
+                                 : "H.264 keeps the source video without re-encoding, for broad playback compatibility.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        } else {
+                            Text("MKV preserves the best available source codec without converting it.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("MP4 includes AAC audio. MKV keeps the best available quality and may require a player such as VLC. Resolution depends on the source.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text("Video downloads require a YouTube source. Artwork and Apple Music playlist export apply to audio only.")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else {
+                    Picker("Preset", selection: $preset) {
+                        ForEach(AudioPreset.allCases) { option in
+                            Text(option.name).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .disabled(worker.busy)
+                    Text(preset.specification).font(.callout).fontWeight(.medium)
+                    Text(preset.detail).font(.caption).foregroundStyle(.secondary)
                 }
-                .labelsHidden()
-                Text(preset.specification).font(.callout).fontWeight(.medium)
-                Text(preset.detail).font(.caption).foregroundStyle(.secondary)
                 Stepper("Concurrent downloads: \(concurrentDownloads)", value: $concurrentDownloads, in: 1...8)
                 Text("Higher values finish sooner but use more bandwidth and processing power.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Toggle("Create Apple Music playlist", isOn: $createAppleMusicPlaylist)
+                    .disabled(downloadVideo)
                 Text("Creates an importable .m3u8 playlist beside the downloaded tracks.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Picker("YouTube artwork", selection: $youtubeArtwork) {
+                    Text("Video thumbnails").tag(YouTubeArtworkChoice.video)
+                    Text("Video + playlist artwork").tag(YouTubeArtworkChoice.both)
+                    Text("None").tag(YouTubeArtworkChoice.none)
+                }
+                .disabled(downloadVideo)
+                .help("Artwork choice captured when YouTube audio links are added to the queue")
             }
 
             Section("Source") {
@@ -161,7 +232,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 18) {
             playlistInput
             feedback
-            if let playlist = worker.playlist {
+            if !queue.sources.isEmpty {
+                if let playlist = worker.playlist {
+                    DisclosureGroup("Preview · \(playlist.name)") {
+                        playlistView(playlist).frame(height: 240)
+                    }
+                }
+                queueView
+            } else if let playlist = worker.playlist {
                 playlistView(playlist)
             } else {
                 emptyState
@@ -176,14 +254,17 @@ struct ContentView: View {
                 Image(systemName: "link")
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                TextField("Spotify or YouTube URL", text: $playlistURL)
+                TextField("Spotify or YouTube links", text: $playlistURL)
                     .textFieldStyle(.plain)
                     .onSubmit(previewPlaylist)
-                    .accessibilityHint("Enter a public Spotify playlist, YouTube playlist, or YouTube video link")
+                    .accessibilityHint("Enter public Spotify or YouTube links separated by whitespace; Preview accepts one link")
                 Button("Preview", action: previewPlaylist)
                     .buttonStyle(.borderedProminent)
                     .disabled(!canPreview)
                     .keyboardShortcut(.return, modifiers: [.command])
+                Button("Add to Queue", action: enqueueLink)
+                    .disabled(destination == nil || playlistURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .help("Queue one or more whitespace-separated links with the current format and folder; current downloads continue")
             }
             .padding(6)
         } label: {
@@ -195,10 +276,19 @@ struct ContentView: View {
     private var feedback: some View {
         if worker.busy {
             HStack(spacing: 10) {
-                ProgressView().controlSize(.small)
-                Text(worker.tracks.isEmpty ? "Loading source…" : "Downloading…")
+                if worker.isPaused {
+                    Image(systemName: "pause.circle")
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+                Text(worker.isPaused ? "All downloads paused" : worker.tracks.isEmpty ? "Loading source…" : "Downloading…")
                 Spacer()
-                Button("Cancel", role: .cancel) { worker.cancel() }
+                if worker.canPauseDownloads {
+                    Button(worker.isPaused ? "Resume" : "Pause") {
+                        if worker.isPaused { worker.resumeDownloads() } else { worker.pauseDownloads() }
+                    }
+                }
+                Button("Cancel Preview", role: .cancel) { worker.cancel() }
                     .keyboardShortcut(.cancelAction)
             }
             .accessibilityElement(children: .combine)
@@ -206,6 +296,9 @@ struct ContentView: View {
             Label(message, systemImage: "info.circle")
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+        }
+        if queue.sources.isEmpty, let message = queue.message {
+            Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
         }
     }
 
@@ -219,7 +312,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 Button(action: startDownload) {
-                    Label("Download", systemImage: "arrow.down.circle.fill")
+                    Label("Add Preview to Queue", systemImage: "text.badge.plus")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
@@ -230,14 +323,35 @@ struct ContentView: View {
             List(worker.tracks) { track in
                 TrackRow(
                     track: track,
-                    status: worker.statuses[track.id],
+                    status: worker.isPaused && worker.statuses[track.id] == "Downloading" ? "Paused" : worker.statuses[track.id],
+                    progress: worker.transferProgress[track.id],
+                    paused: worker.isPaused,
                     manualURL: Binding(
                         get: { worker.manualURL(for: track.id) },
                         set: { worker.setManualURL($0, for: track.id) }
                     ),
-                    canRetry: destination != nil && !worker.busy,
+                    canRetry: destination != nil && !worker.busy
+                        && (!downloadVideo || isYouTubeURL(worker.previewedURL ?? "")),
                     retry: { retryTrack(track) }
                 )
+                .contentShape(Rectangle())
+                .contextMenu {
+                    if queue.isPaused {
+                        Button { queue.resumeAll() } label: {
+                            Label("Resume all downloads", systemImage: "play.fill")
+                        }
+                    } else {
+                        Button { queue.pauseAll() } label: {
+                            Label("Pause all downloads", systemImage: "pause.fill")
+                        }
+                        .disabled(!queue.hasWork)
+                    }
+                    Divider()
+                    Button { showInFinder(track) } label: {
+                        Label("Show in Finder", systemImage: "folder")
+                    }
+                    .disabled(worker.location(for: track.id) == nil && destination == nil)
+                }
             }
             .listStyle(.inset)
             .overlay {
@@ -266,6 +380,82 @@ struct ContentView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var queueView: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Download queue · \(queue.items.count) items").font(.title2).fontWeight(.semibold)
+                Spacer()
+                Button("Clear Finished") { queue.clearFinished() }
+            }
+            HStack {
+                Button("Pause All") { queue.pauseAll() }.disabled(!queue.hasWork || queue.isPaused)
+                Button("Resume All") { queue.resumeAll() }.disabled(!queue.hasPausedItems)
+                Button("Cancel All", role: .cancel) { queue.cancelAll() }.disabled(!queue.hasWork)
+                    .keyboardShortcut(worker.busy ? nil : .cancelAction)
+                Spacer()
+                Text("\(queue.items.filter { $0.state == .active }.count) active · \(queue.items.filter { $0.state == .queued }.count) queued")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if queue.isPaused {
+                Label("Queue paused. Added links will wait for Resume All.", systemImage: "pause.circle")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let message = queue.message { Text(message).font(.caption).textSelection(.enabled) }
+            if let notice = queue.capacityNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
+            List {
+                ForEach(queue.sources.filter { $0.playlistURL != nil || $0.artworkURL != nil }) { source in
+                    HStack {
+                        Text(source.metadata?.name ?? "Completed source").font(.caption).lineLimit(1)
+                        Spacer()
+                        if let playlist = source.playlistURL {
+                            Button("Show Playlist") { reveal(playlist) }.font(.caption)
+                        }
+                        if let artwork = source.artworkURL {
+                            Button("Show Artwork") { reveal(artwork) }.font(.caption)
+                        }
+                    }
+                }
+                ForEach(queue.sources.filter { $0.loading || $0.error != nil || $0.artworkTask != nil }) { source in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(source.metadata?.name ?? source.url).lineLimit(1)
+                        Text(source.error ?? (source.artworkTask != nil ? "Saving playlist artwork…" : source.started ? "Loading link…" : "Link queued for preview"))
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(queue.items) { item in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(item.sourceName) · \(item.settings.displayName) · \(item.settings.destination.lastPathComponent)")
+                            .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            .help(item.settings.destination.path)
+                        TrackRow(track: item.track, status: item.status, progress: item.progress, paused: item.held,
+                            manualURL: Binding(get: { item.manualURL }, set: { queue.setManualURL($0, for: item) }),
+                            canRetry: item.state == .failed || item.state == .canceled,
+                            retry: { queue.retry(item, manualURL: item.manualURL) })
+                    }
+                    .contentShape(Rectangle())
+                    .contextMenu {
+                        if item.state == .paused {
+                            Button { queue.resume(item) } label: { Label("Resume Download", systemImage: "play.fill") }
+                        } else {
+                            Button { queue.pause(item) } label: { Label("Pause Download", systemImage: "pause.fill") }
+                                .disabled(item.state != .active && item.state != .queued)
+                        }
+                        Button("Cancel Download", role: .cancel) { queue.cancel(item) }.disabled(item.state.terminal)
+                        if item.state == .failed || item.state == .canceled {
+                            Button("Retry Download") { queue.retry(item) }
+                        }
+                        Divider()
+                        Button("Pause All Downloads") { queue.pauseAll() }.disabled(!queue.hasWork)
+                        Button("Resume All Downloads") { queue.resumeAll() }.disabled(!queue.hasPausedItems)
+                        Divider()
+                        Button("Show in Finder") { reveal(queue.location(for: item)) }
+                    }
+                }
+            }
+            .listStyle(.inset)
+        }
+    }
+
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup {
@@ -276,26 +466,29 @@ struct ContentView: View {
             .help("Reload the playlist or video")
 
             Button(action: startDownload) {
-                Label("Download", systemImage: "arrow.down.circle")
+                Label("Add Preview to Queue", systemImage: "text.badge.plus")
             }
             .disabled(!canDownload)
-            .help("Download all tracks with the selected audio preset")
+            .help("Add the previewed items to the queue with the current format and folder")
         }
     }
 
     private var canPreview: Bool {
-        !worker.busy && !playlistURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !worker.busy && inputLinks.count == 1
     }
+
+    private var inputLinks: [String] { playlistURL.split(whereSeparator: \.isWhitespace).map(String.init) }
 
     private var canDownload: Bool {
         !worker.busy && destination != nil && !worker.tracks.isEmpty
             && worker.previewedURL == playlistURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            && (!downloadVideo || isYouTubeURL(worker.previewedURL ?? ""))
     }
 
     private func previewPlaylist() {
         guard canPreview else { return }
         let url = playlistURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if isYouTubeURL(url) {
+        if isYouTubeURL(url) && !downloadVideo {
             youtubeURLIsPlaylist = isYouTubePlaylistURL(url)
             showYouTubeThumbnailPrompt = true
         } else {
@@ -326,16 +519,27 @@ struct ContentView: View {
     }
 
     private func startDownload() {
-        guard canDownload, let destination else { return }
-        worker.download(
-            url: playlistURL.trimmingCharacters(in: .whitespacesAndNewlines),
-            destination: destination,
-            preset: preset.rawValue,
-            createPlaylist: createAppleMusicPlaylist,
-            concurrentDownloads: concurrentDownloads,
-            youtubeArtwork: youtubeArtwork.rawValue,
-            manualURLs: worker.manualURLs
-        )
+        guard canDownload, let settings = queueSettings, let metadata = worker.playlist else { return }
+        queue.enqueuePreview(url: playlistURL.trimmingCharacters(in: .whitespacesAndNewlines), metadata: metadata,
+            tracks: worker.tracks, settings: settings, manualURLs: worker.manualURLs)
+    }
+
+    private var queueSettings: DownloadSettings? {
+        guard let destination else { return nil }
+        return DownloadSettings(destination: destination, preset: selectedOutputPreset,
+            createPlaylist: createAppleMusicPlaylist && !downloadVideo, youtubeArtwork: youtubeArtwork.rawValue)
+    }
+
+    private func enqueueLink() {
+        guard let settings = queueSettings else { return }
+        let links = inputLinks
+        for (index, link) in links.enumerated() {
+            if !queue.enqueue(url: link, settings: settings) {
+                playlistURL = links[index...].joined(separator: " ")
+                return
+            }
+        }
+        playlistURL = ""
     }
 
     private func retryTrack(_ track: Track) {
@@ -347,8 +551,33 @@ struct ContentView: View {
             track.id,
             url: url,
             destination: destination,
-            preset: preset.rawValue
+            preset: selectedOutputPreset
         )
+    }
+
+    private var selectedOutputPreset: String {
+        guard downloadVideo else { return preset.rawValue }
+        if videoCodec == .hevc && videoPreset != .mkvBest {
+            return videoPreset == .mp4_720 ? "video-mp4-hevc-720" : "video-mp4-hevc-1080"
+        }
+        return videoPreset.rawValue
+    }
+
+    private func showInFinder(_ track: Track) {
+        if let item = queue.items.last(where: { $0.track.id == track.id && $0.sourceURL == worker.previewedURL }) {
+            reveal(queue.location(for: item))
+            return
+        }
+        reveal(worker.location(for: track.id) ?? destination)
+    }
+
+    private func reveal(_ location: URL?) {
+        guard let location else { return }
+        if (try? location.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+            NSWorkspace.shared.open(location)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting([location])
+        }
     }
 
     private func chooseFolder() {
@@ -365,6 +594,8 @@ struct ContentView: View {
 private struct TrackRow: View {
     let track: Track
     let status: String?
+    let progress: TransferProgress?
+    let paused: Bool
     @Binding var manualURL: String
     let canRetry: Bool
     let retry: () -> Void
@@ -381,6 +612,9 @@ private struct TrackRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                if let progress {
+                    TransferProgressView(progress: progress, paused: paused)
+                }
                 if status?.hasPrefix("Failed") == true {
                     HStack {
                         TextField("Direct YouTube URL", text: $manualURL)
@@ -414,6 +648,7 @@ private struct TrackRow: View {
     private var statusSymbol: String {
         guard let status else { return "circle" }
         if status == "Downloading" { return "arrow.down.circle" }
+        if status == "Paused" { return "pause.circle" }
         if status == "Saved" { return "checkmark.circle.fill" }
         if status.hasPrefix("Failed") { return "exclamationmark.triangle.fill" }
         return "circle"
@@ -424,5 +659,69 @@ private struct TrackRow: View {
         if status == "Saved" { return .green }
         if status.hasPrefix("Failed") { return .red }
         return .secondary
+    }
+}
+
+private struct TransferProgressView: View {
+    let progress: TransferProgress
+    let paused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(paused ? "Paused · \(progress.stage)" : progress.stage)
+                Spacer()
+                if let fraction = progress.fraction {
+                    Text(fraction, format: .percent.precision(.fractionLength(0)))
+                        .monospacedDigit()
+                }
+            }
+            if let fraction = progress.fraction {
+                ProgressView(value: fraction)
+                    .accessibilityLabel(progress.stage)
+            } else if !paused {
+                ProgressView().progressViewStyle(.linear)
+                    .accessibilityLabel(progress.stage)
+            }
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                Text(details(at: context.date))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: 480)
+        .padding(.top, 3)
+    }
+
+    private func bytes(_ value: Double) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(value), countStyle: .file)
+    }
+
+    private func time(_ seconds: Double) -> String {
+        let seconds = Int(min(seconds, 31_536_000))
+        if seconds >= 3600 { return "\(seconds / 3600)h \((seconds % 3600) / 60)m" }
+        if seconds >= 60 { return "\(seconds / 60)m \(seconds % 60)s" }
+        return "\(seconds)s"
+    }
+
+    private func details(at date: Date) -> String {
+        if paused { return "Paused or waiting for a download slot; right-click for resume options" }
+        let elapsed = max(0, date.timeIntervalSince(progress.updatedAt))
+        var parts: [String] = []
+        if let downloaded = progress.downloadedBytes {
+            let total = progress.totalBytes.map { " of about \(bytes($0))" } ?? ""
+            parts.append("\(bytes(downloaded))\(total)")
+        }
+        if elapsed < 10 {
+            if let speed = progress.speed, speed > 0 { parts.append("\(bytes(speed))/s") }
+            if let eta = progress.eta { parts.append("About \(time(eta)) remaining") }
+        }
+        if elapsed >= 30 && progress.stage.hasPrefix("Downloading") {
+            parts.append("No update for \(time(elapsed)); source may be slow or retrying")
+        } else if parts.isEmpty {
+            parts.append("\(time(elapsed)) elapsed")
+        }
+        return parts.joined(separator: " · ")
     }
 }

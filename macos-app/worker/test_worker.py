@@ -1,6 +1,7 @@
 """Protocol checks that run before installing spotDL's network dependencies."""
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-WORKER = Path(__file__).with_name("worker.py")
+WORKER = Path(os.environ.get(
+    "PLAYLIST_FERRY_TEST_RESOURCES", str(Path(__file__).parent)
+)) / "worker.py"
 
 
 def load_worker_module():
@@ -23,6 +26,65 @@ def load_worker_module():
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_queue_snapshot_downloads_one_item_without_refetching_playlist(self):
+        worker = load_worker_module()
+        song = worker.youtube_song({"id": "jNQXAC9IVRw", "title": "Fixture", "duration": 19}, 2, 3, "Videos")
+        payload = worker.song_data(song)["download_data"]
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "load_source") as load, patch.object(worker, "download") as download:
+            worker.handle({"version": 1, "action": "download_item", "url": "https://www.youtube.com/playlist?list=PLfixture",
+                           "track_id": song.song_id, "download_data": payload, "destination": folder,
+                           "preset": "video-mp4-720", "youtube_artwork": "none",
+                           "manual_url": "https://youtu.be/dQw4w9WgXcQ"})
+        load.assert_not_called()
+        download.assert_called_once()
+        args = download.call_args.args
+        self.assertEqual(len(args[0]), 1)
+        self.assertEqual(args[0][0].list_position, 2)
+        self.assertIsNone(args[0][0].cover_url)
+        self.assertEqual(args[0][0].download_url, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        self.assertEqual(args[-1], {song.song_id: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"})
+        self.assertFalse(args[4])
+        self.assertEqual(args[5], 1)
+
+    def test_queue_snapshot_rejects_unknown_item_and_non_youtube_override(self):
+        worker = load_worker_module()
+        song = worker.youtube_song({"id": "jNQXAC9IVRw", "title": "Fixture"}, 1, 1, "Videos")
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "download") as download:
+            request = {"version": 1, "action": "download_item", "url": "https://youtu.be/jNQXAC9IVRw",
+                       "track_id": "wrong", "download_data": worker.song_data(song)["download_data"],
+                       "destination": folder, "preset": "video-mp4-720"}
+            with self.assertRaisesRegex(ValueError, "match"):
+                worker.handle(request)
+            request.update(track_id=song.song_id, manual_url="https://example.com/video")
+            with self.assertRaises(ValueError):
+                worker.handle(request)
+        download.assert_not_called()
+
+    def test_queue_audio_snapshot_keeps_audio_preset_and_source_metadata(self):
+        worker = load_worker_module()
+        song = worker.youtube_song({"id": "jNQXAC9IVRw", "title": "Fixture", "duration": 19}, 1, 1, "Videos")
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "load_source") as load, patch.object(worker, "download") as download:
+            worker.handle({"version": 1, "action": "download_item", "url": "https://youtu.be/jNQXAC9IVRw",
+                           "track_id": song.song_id, "download_data": worker.song_data(song)["download_data"],
+                           "destination": folder, "preset": "apple-universal", "youtube_artwork": "video"})
+        load.assert_not_called()
+        self.assertEqual(download.call_args.args[0][0].name, "Fixture")
+        self.assertEqual(download.call_args.args[2], "apple-universal")
+
+    def test_queue_spotify_snapshot_initializes_client_without_refetching_source(self):
+        worker = load_worker_module()
+        song = worker.youtube_song({"id": "jNQXAC9IVRw", "title": "Fixture"}, 1, 1, "Playlist")
+        song = worker.replace(song, song_id="4uLU6hMCjMI75M1A2tKUQC", url="https://open.spotify.com/track/4uLU6hMCjMI75M1A2tKUQC", download_url=None)
+        with tempfile.TemporaryDirectory() as folder, patch.object(worker, "load_source") as load, patch.object(worker, "download") as download, patch(
+            "spotdl.utils.spotify.SpotifyClient.init"
+        ) as initialize:
+            worker.handle({"version": 1, "action": "download_item", "url": "https://open.spotify.com/playlist/30eOhDJsGGMtzE6WHpIpTY",
+                           "track_id": song.song_id, "download_data": worker.song_data(song)["download_data"],
+                           "destination": folder, "preset": "apple-universal"})
+        initialize.assert_called_once()
+        load.assert_not_called()
+        self.assertEqual(download.call_args.args[0][0].song_id, song.song_id)
+
     def request(self, payload: object):
         result = subprocess.run(
             [sys.executable, str(WORKER)],
@@ -73,6 +135,145 @@ class WorkerProtocolTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("preset", event["message"])
+
+    def test_video_presets_reject_spotify_before_network_access(self):
+        for preset in load_worker_module().VIDEO_PRESETS:
+            with self.subTest(preset=preset):
+                code, event = self.request({
+                    "version": 1, "action": "download",
+                    "url": "https://open.spotify.com/playlist/30eOhDJsGGMtzE6WHpIpTY",
+                    "destination": str(WORKER.parent), "preset": preset,
+                })
+                self.assertEqual(code, 2)
+                self.assertIn("require a YouTube", event["message"])
+
+    def test_video_download_isolates_failures_and_skips_audio_exports(self):
+        worker = load_worker_module()
+        songs = [SimpleNamespace(song_id="good"), SimpleNamespace(song_id="bad")]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "video.mp4"
+            with patch.object(worker, "download_video", side_effect=[output, RuntimeError("Unavailable")]), patch.object(
+                worker, "emit"
+            ) as emit, patch("spotdl.download.downloader.Downloader") as audio, patch.object(
+                worker, "write_apple_music_playlist"
+            ) as playlist, patch.object(worker, "write_youtube_playlist_artwork") as artwork:
+                worker.download(songs, Path(folder), "video-mp4-1080", "Videos", True, 1, {},
+                                playlist_artwork_url="https://example.com/art.jpg")
+            audio.assert_not_called()
+            playlist.assert_not_called()
+            artwork.assert_not_called()
+            events = [(call.args[0], call.kwargs) for call in emit.call_args_list]
+            self.assertIn(("track_complete", {"id": "good", "path": str(output)}), events)
+            self.assertIn(("track_failed", {"id": "bad", "message": "Unavailable"}), events)
+            self.assertEqual(events[-1][1]["failed"], 1)
+
+    def test_video_output_uses_final_postprocessed_path(self):
+        worker = load_worker_module()
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "merged.mkv"
+            output.touch()
+            song = SimpleNamespace(song_id="video", list_position=1, download_url="https://youtu.be/dQw4w9WgXcQ")
+            with patch("yt_dlp.YoutubeDL") as client:
+                def finish(*args, **kwargs):
+                    client.call_args.args[0]["post_hooks"][0](str(output))
+                client.return_value.__enter__.return_value.extract_info.side_effect = finish
+                self.assertEqual(worker.download_video(song, Path(folder), "video-mkv-best"), output)
+            with patch("yt_dlp.YoutubeDL"), self.assertRaisesRegex(RuntimeError, "No YouTube video"):
+                worker.download_video(song, Path(folder), "video-mp4-720")
+
+    def test_progress_reports_streams_throttles_and_handles_unknown_sizes(self):
+        worker = load_worker_module()
+        progress = worker.TrackProgress("video")
+        with patch.object(worker, "emit") as emit, patch.object(
+            worker.time, "monotonic", side_effect=[0, 0.1, 0.6, 0.7, 0.8, 0.9]
+        ):
+            data = {"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100,
+                    "speed": 1024, "eta": 2, "info_dict": {"acodec": "none"}}
+            progress.download_hook(data)
+            progress.download_hook(data)
+            progress.download_hook({**data, "downloaded_bytes": 75})
+            progress.download_hook({**data, "info_dict": {"vcodec": "none"},
+                                    "total_bytes": None, "speed": float("nan"), "eta": float("inf")})
+            progress.download_hook({"status": "finished"})
+            progress.processing_hook({"status": "started", "postprocessor": "Merger"})
+        self.assertEqual(emit.call_count, 5)
+        events = [call.kwargs for call in emit.call_args_list]
+        self.assertEqual(events[0]["fraction"], 0.5)
+        self.assertEqual(events[1]["fraction"], 0.75)
+        self.assertEqual(events[2]["stage"], "Downloading audio")
+        self.assertIsNone(events[2]["fraction"])
+        self.assertIsNone(events[2]["speed"])
+        self.assertIsNone(events[2]["eta"])
+        self.assertEqual(events[-1]["stage"], "Merging video and audio")
+
+    def test_audio_callbacks_report_download_and_conversion_progress(self):
+        worker = load_worker_module()
+        from spotdl.download.progress_handler import ProgressHandler
+        song = worker.youtube_song({"id": "jNQXAC9IVRw", "title": "Fixture"}, 1, 1, "Fixture")
+        progress = worker.TrackProgress(song.song_id)
+        handler = ProgressHandler(simple_tui=True, web_ui=True, update_callback=progress.audio_hook)
+        with patch.object(worker, "emit") as emit:
+            tracker = handler.get_new_tracker(song)
+            tracker.yt_dlp_progress_hook({"status": "downloading", "downloaded_bytes": 50, "total_bytes": 100})
+            tracker.ffmpeg_progress_hook(50)
+        events = [call.kwargs for call in emit.call_args_list]
+        self.assertTrue(any(event["stage"] == "Downloading" and event["fraction"] == 0.5 for event in events))
+        self.assertTrue(any(event["stage"] == "Converting" and event["fraction"] == 0.48 for event in events))
+
+    def test_hevc_failure_retains_source_and_removes_incomplete_conversion(self):
+        worker = load_worker_module()
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            source.write_bytes(b"original video")
+            temporary = Path(folder) / ".video.encoding.mp4"
+            temporary.write_bytes(b"incomplete encode")
+            probe = {"streams": [{"codec_type": "video", "codec_name": "h264", "bit_rate": "1000000"}],
+                     "format": {"duration": "10"}}
+            with patch.object(worker, "media_tool", side_effect=lambda name: name), patch.object(
+                worker.subprocess, "check_output", side_effect=lambda args, **kwargs:
+                    b" V....D hevc_videotoolbox HEVC encoder\n" if "-encoders" in args else json.dumps(probe).encode()
+            ), patch.object(worker.subprocess, "Popen") as process, patch.object(worker, "emit"):
+                process.return_value.__enter__.return_value.stdout = ["out_time_us=5000000\n"]
+                process.return_value.__enter__.return_value.wait.return_value = 1
+                with self.assertRaisesRegex(RuntimeError, "H.265 encoding failed"):
+                    worker.encode_hevc(source, worker.TrackProgress("video"), 720)
+            self.assertEqual(source.read_bytes(), b"original video")
+            self.assertFalse(temporary.exists())
+
+    def test_hevc_retry_does_not_encode_an_already_converted_file(self):
+        worker = load_worker_module()
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "video.mp4"
+            source.write_bytes(b"HEVC video")
+            with patch.object(worker, "media_tool", side_effect=lambda name: name), patch.object(
+                worker.subprocess, "check_output", return_value=b'{"streams":[{"codec_type":"video","codec_name":"hevc"}]}'
+            ), patch.object(worker.subprocess, "Popen") as process:
+                self.assertEqual(worker.encode_hevc(source, worker.TrackProgress("video"), 720), source)
+            process.assert_not_called()
+
+    def test_video_retry_keeps_position_and_downloads_exact_manual_url(self):
+        worker = load_worker_module()
+        songs = [worker.youtube_song(
+            {"id": video_id, "title": "Video", "duration": 19}, index, 2, "Videos"
+        ) for index, video_id in enumerate(["jNQXAC9IVRw", "dQw4w9WgXcQ"], 1)]
+        with tempfile.TemporaryDirectory() as folder, patch.object(
+            worker, "load_source", return_value=({"name": "Videos"}, songs)
+        ), patch.object(worker, "download_video", return_value=Path(folder) / "video.mkv") as video, patch.object(
+            worker, "emit"
+        ), patch.object(worker, "update_apple_music_playlist") as playlist:
+            worker.handle({
+                "version": 1, "action": "retry_track",
+                "url": "https://www.youtube.com/playlist?list=PLfixture",
+                "track_id": songs[1].song_id, "manual_url": "https://youtu.be/jNQXAC9IVRw",
+                "destination": folder, "preset": "video-mkv-best",
+                "playlist_path": str(Path(folder) / "existing.m3u8"),
+            })
+        video.assert_called_once()
+        retried_song, _, preset = video.call_args.args
+        self.assertEqual(retried_song.list_position, 2)
+        self.assertEqual(retried_song.download_url, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+        self.assertEqual(preset, "video-mkv-best")
+        playlist.assert_not_called()
 
     def test_rejects_non_boolean_playlist_setting(self):
         code, event = self.request(
